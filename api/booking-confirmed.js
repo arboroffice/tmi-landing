@@ -29,12 +29,14 @@ module.exports = async function handler(req, res) {
   // Never trust webhook attendee details as booking proof. Verify the specific
   // paid roadmap event against Cal's authenticated API; booking is not intake.
   const payload=body.payload||{};
-  const roadmapEvent=Number(payload.eventTypeId||payload.eventType?.id)===7939176||[payload.type,payload.eventTypeSlug,payload.eventType?.slug].includes('ai-opportunity-roadmap');
+  const opportunityBooking=require('./_opportunity-booking');
+  const roadmapEvent=Number(payload.eventTypeId||payload.eventType?.id)===opportunityBooking.EVENT_ID||[payload.type,payload.eventTypeSlug,payload.eventType?.slug].includes(opportunityBooking.SLUG);
   const roadmapRows=advantageRows.filter(r=>r.offer==='roadmap');
   if(roadmapEvent){
     const app=require('./_advantage').production();
-    for(const lead of roadmapRows.filter(r=>r.status==='paid'))await app.syncOpportunityBooking(lead,{refresh:true});
-    return res.status(200).json({ok:true,note:'Roadmap calendar checked'});
+    const gate=await app.enforceOpportunityBooking(payload);
+    if(gate.action==='unverified')for(const lead of roadmapRows.filter(r=>r.status==='paid'))await app.syncOpportunityBooking(lead,{refresh:true});
+    return res.status(200).json({ok:true,note:gate.action==='cancelled'?'Unpaid booking cancelled':'Roadmap calendar checked'});
   }
   // An unrelated booking must not mark roadmap preparation complete or start
   // the legacy sales sequence for an existing roadmap buyer.

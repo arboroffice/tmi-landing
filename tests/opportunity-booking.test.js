@@ -6,3 +6,23 @@ test('calendar matching uses the paid buyer, exact event, and post-purchase crea
 test('cancelled booking is returned as cancelled, never confirmed',async()=>{const f=fixture([{...booking,status:'cancelled'}]);assert.equal((await f.cal.lookup(lead)).booking.status,'cancelled');});
 test('calendar access failures and a second calendar charge cannot grant booking confirmation',async()=>{const f=fixture([booking],99700);assert.equal((await f.cal.lookup(lead)).available,false);const c=create({env:{},fetcher:async()=>({ok:true,json:async()=>({data:[{id:7939176,slug:'ai-opportunity-roadmap',price:0}]})})});assert.equal((await c.lookup(lead)).available,false);assert.equal((await f.cal.lookup({...lead,status:'checkout'})).booking,null);});
 test('health checks are read-only and expose no attendee details or key',async()=>{const f=fixture([]);assert.deepEqual(await f.cal.health(),{event_found:true,no_second_charge:true,booking_read:true});assert.ok(f.calls.every(c=>!c.options.method||c.options.method==='GET'));assert.equal(JSON.stringify(await f.cal.health()).includes('fixture-only'),false);});
+test('a private booking link is single-use, free, and never the public event URL',async()=>{
+ const {privateBookingUrl}=require('../api/_opportunity-booking');
+ assert.equal(privateBookingUrl('https://cal.com/miaeliana/ai-opportunity-roadmap'),null);
+ assert.equal(privateBookingUrl('https://cal.com/d/paidlinkfixture01'),'https://cal.com/d/paidlinkfixture01');
+ assert.equal(privateBookingUrl('http://cal.com/d/paidlinkfixture01'),null);
+ const calls=[];let hidden=false,slug='ai-opportunity-roadmap',price=0;
+ const cal=create({env:{CAL_API_KEY:'fixture-only'},fetcher:async(url,options)=>{calls.push({url,options,body:options.body?JSON.parse(options.body):null});
+  if(url.includes('/private-links'))return {ok:true,json:async()=>({status:'success',data:{linkId:'paidlinkfixture01',eventTypeId:7939176,bookingUrl:'https://cal.com/d/paidlinkfixture01',maxUsageCount:1,usageCount:0,isExpired:false}})};
+  if(url.endsWith('/event-types/7939176')&&options.method==='PATCH'){const body=JSON.parse(options.body);if(body.price!=null)price=body.price;if(body.slug)slug=body.slug;if(body.hidden!=null)hidden=body.hidden;return {ok:true,json:async()=>({status:'success',data:{}})};}
+  if(url.endsWith('/event-types/7939176'))return {ok:true,json:async()=>({status:'success',data:{id:7939176,slug,price,hidden,lengthInMinutes:60}})};
+  if(url.includes('/event-types?'))return {ok:true,json:async()=>({status:'success',data:[{id:7939176,slug:'ai-opportunity-roadmap',price:0,hidden:false,lengthInMinutes:60}]})};
+  return {ok:false,json:async()=>({status:'error'})};}});
+ const issued=await cal.issueLink();assert.equal(issued.url,'https://cal.com/d/paidlinkfixture01');assert.equal(issued.linkId,'paidlinkfixture01');
+ const created=calls.find(c=>c.url.includes('/private-links'));assert.equal(created.options.method,'POST');assert.deepEqual(created.body,{maxUsageCount:1});assert.equal(JSON.stringify(created.body).includes('price'),false);
+ const retired=calls.find(c=>c.options.method==='PATCH'&&c.body.hidden===true);assert.equal(retired.body.price,undefined);assert.match(retired.body.slug,/^aicall-[a-f0-9]{36}$/);assert.equal(hidden,true);assert.notEqual(slug,'ai-opportunity-roadmap');
+ const priced=create({env:{CAL_API_KEY:'fixture-only'},fetcher:async(url)=> ({ok:true,json:async()=>url.includes('/event-types?')?{status:'success',data:[{id:7939176,slug:'ai-opportunity-roadmap',price:99700}]}:{status:'error'}})});
+ await assert.rejects(priced.issueLink(),/another charge/);
+ const brokenCalls=[];const broken=create({env:{CAL_API_KEY:'fixture-only'},fetcher:async(url,options)=>{brokenCalls.push({url,body:options.body?JSON.parse(options.body):null,method:options.method});if(options.method==='PATCH')return {ok:true,json:async()=>({status:'success',data:{}})};if(url.endsWith('/event-types/7939176'))return {ok:true,json:async()=>({status:'success',data:{id:7939176,slug:'aicall-broke',price:99700,hidden:true,lengthInMinutes:60}})};return {ok:true,json:async()=>({status:'success',data:[{id:7939176,slug:'ai-opportunity-roadmap',price:0,hidden:false,lengthInMinutes:60}]})};}});
+ await assert.rejects(broken.issueLink(),/another charge/);const revert=brokenCalls.filter(c=>c.method==='PATCH').at(-1);assert.equal(revert.body.price,0);assert.equal(revert.body.slug,'ai-opportunity-roadmap');assert.equal(brokenCalls.some(c=>c.url.includes('/private-links')),false);
+});
