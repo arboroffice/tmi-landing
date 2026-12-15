@@ -14,6 +14,10 @@ module.exports=async function(req,res){
       const rows=await app.db.list('advantage_leads',{order:'created_at',ascending:false,limit:250});
       return res.json(rows.map(({id,name,email,company,offer,status,authority,consent,created_at,paid_at,checkout_at,expired_at,followups_paused,onboarding_at})=>({id,name,email,company,offer,status,authority,consent,created_at,paid_at,checkout_at,expired_at,followups_paused,onboarding_at})));
     }
+    if(q.action==='quiz_unsubscribe' && ['GET','POST'].includes(req.method)){
+      await app.quizCalls.unsubscribe(String(q.id||''),q.sig);
+      return res.send('You are unsubscribed from workflow call reminders.');
+    }
     if(q.action==='unsubscribe'&&['GET','POST'].includes(req.method)){await app.unsubscribe(String(q.id||''),q.sig);return res.status(200).send('You are unsubscribed from TMI AI Advantage follow-ups.');}
     if(req.method==='GET'){
       // Idempotent install creates only this funnel's signed webhook, not a charge.
@@ -40,6 +44,7 @@ module.exports=async function(req,res){
     if(b.website)return res.json({ok:true});
     if(b.action!=='qualify')await app.rate((req.headers['x-forwarded-for']?.split(',')[0]||req.socket?.remoteAddress||'unknown')+':'+String(b.action),['opportunity_intake_get','opportunity_intake_save'].includes(b.action)?1:10);
     if(['opportunity_intake_get','opportunity_intake_save'].includes(b.action))return res.json(await app.opportunityIntake(b));
+    if(b.action==='quiz_call')return res.status(201).json(await app.quizCalls.capture(b));
     if(b.action==='capture')return res.status(201).json(await app.capture(b));
     if(b.action==='checkout')return res.json(await app.checkout(b));
     if(b.action==='callback')return res.json(await app.callback(b));

@@ -25,6 +25,11 @@ module.exports = async function handler(req, res) {
   // A paid AI Advantage customer is arranging delivery, not entering the
   // legacy audit sales sequence. Cal still sends its calendar confirmation.
   const tmiDb = require('./_tmi-db');
+  if (body.triggerEvent !== 'BOOKING_CANCELLED') {
+    const id = require('./_quiz-calls').idFor(email);
+    const quiz = await tmiDb.getById('site_submissions',id);
+    if (quiz && !quiz.booked_at) await tmiDb.update('site_submissions',id,{booked_at:new Date().toISOString()});
+  }
   const advantageRows = await tmiDb.list('advantage_leads', { where: [['email', '==', email.toLowerCase()]] });
   // Never trust webhook attendee details as booking proof. Verify the specific
   // paid roadmap event against Cal's authenticated API; booking is not intake.

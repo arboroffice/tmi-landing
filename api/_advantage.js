@@ -155,7 +155,9 @@ function factory({db, stripe, queue, mail, env = process.env, launchDrain=async(
   }
   function signature(id) {return crypto.createHmac('sha256',key()).update('unsub:'+id).digest('hex');}
   async function unsubscribe(id,sig) {if(!sig||sig!==signature(id))throw Object.assign(new Error('Invalid unsubscribe link'),{status:400});const l=await db.getById('advantage_leads',id);if(!l)throw Object.assign(new Error('Request not found'),{status:404});await db.update('advantage_leads',id,{...(['paid','refunded','disputed'].includes(l.status)?{}:{status:'unsubscribed'}),consent:false,followups_paused:true,unsubscribed_at:now()});return true;}
+  const quizCalls = require('./_quiz-calls').create({db,schedule,mail,sender:sales.sender,signature,stopped,claim});
   async function work(id,step) {
+    if (String(id).startsWith('quiz-')) return quizCalls.work(id,step);
     if(id==='__probe__'){await db.update('advantage_config','health',{queue_verified_at:now()});return;}
     if(id==='__outbox__'){
       try{await launchDrain();}catch(e){console.error('Launch outbox pending:',e.message);}
@@ -212,7 +214,7 @@ function factory({db, stripe, queue, mail, env = process.env, launchDrain=async(
     else if(['charge.refunded','charge.dispute.created'].includes(e.type)){const pi=s.payment_intent;if(!pi)return;const l=await db.findOne('advantage_leads','payment_intent',pi);if(l)await db.update('advantage_leads',l.id,{status:e.type==='charge.refunded'?'refunded':'disputed'});}
   }
   async function health(){const c=await db.getById('advantage_config','stripe'),h=await db.getById('advantage_config','health'),b=await stripe.balance.retrieve();const domains=await mail.domains.list(),sender=await db.getById('advantage_config','email_sender'),probe=await db.getById('advantage_config','email_probe');const domain=(String(sender?.from||'').match(/@([^>]+)>/)||[])[1];const ready=!!sender?.verified&&probe?.accepted===true&&probe?.delivered===true&&(domains.data?.data||[]).some(d=>d.name===domain&&d.status==='verified');return {ok:true,live:b.livemode===true,payments:true,roadmap_checkout_verified_at:h?.roadmap_checkout_verified_at||null,checkout_verified_at:h?.checkout_verified_at||null,email:ready,email_webhook:!!(await db.getById('advantage_config','email_webhook'))?.id,queue:!!env.QSTASH_TOKEN,queue_verified_at:h?.queue_verified_at||null,webhook:!!c?.endpoint,roadmap_calendar:await calendar.health(),agents:await sales.health()};}
-  return {schedule,cosLink,syncOpportunityBooking,sales,verifyRoadmapCheckout,opportunityIntake,opportunityLink,authorized,seal,OFFERS,rate,capture,checkout,callback,qualify,settle,work,event,ensureWebhook,initialize,health,unseal,signature,unsubscribe,db,stripe};
+  return {quizCalls,schedule,cosLink,syncOpportunityBooking,sales,verifyRoadmapCheckout,opportunityIntake,opportunityLink,authorized,seal,OFFERS,rate,capture,checkout,callback,qualify,settle,work,event,ensureWebhook,initialize,health,unseal,signature,unsubscribe,db,stripe};
 }
 let instance;
 function production(){if(instance)return instance;const db=require('./_tmi-db'),stripe=require('stripe')(process.env.STRIPE_SECRET_KEY),{Client}=require('@upstash/qstash'),{Resend}=require('resend');instance=factory({db,stripe,queue:new Client({token:process.env.QSTASH_TOKEN}),mail:new Resend(process.env.RESEND_API_KEY),launchDrain:()=>require('./_launch').production().drain(),calendar:require('./_opportunity-booking').create()});return instance;}
