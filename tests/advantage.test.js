@@ -13,7 +13,8 @@ function harness(calendar){
   db.db=()=>({collection:c=>({doc:id=>({c,id})}),runTransaction:async cb=>cb({get:async r=>({exists:rows.has(k(r.c,r.id)),data:()=>rows.get(k(r.c,r.id))}),set:(r,d)=>rows.set(k(r.c,r.id),d)})});
   const stripe={webhookEndpoints:{create:async()=>({id:'we_fake',secret:'fake_webhook_signing_value'})},checkout:{sessions:{create:async(p,options)=>{const id='cs_'+options.idempotencyKey;let s=sessions.get(id);if(!s){s={id,url:'https://checkout.stripe.com/c/pay/fake',status:'open',mode:p.mode,payment_status:'unpaid',amount_total:p.line_items[0].price_data.unit_amount,currency:'usd',metadata:p.metadata,params:p};sessions.set(id,s);}return s;},expire:async id=>{sessions.get(id).status='expired';return sessions.get(id);},retrieve:async id=>{if(!sessions.has(id))throw new Error('Unknown session');return sessions.get(id);}}}};
   const queue={publishJSON:async j=>jobs.push(j)};
-  const app=factory({db,stripe,queue,calendar,mail:{emails:{send:async(m,options)=>{if(mailFailure)return {error:{message:'fixture email outage'}};(m.to==='mia@tmitechai.com'?ownerEmails:emails).push({m,options});return {data:{id:'mail_fake'}};}}},env:{JWT_SECRET:'fixture_only_not_a_real_key'}});
+  const cal=Object.assign({lookup:async()=>({available:false,booking:null}),health:async()=>({booking_read:false}),issueLink:async()=>({linkId:'paidlinkfixture01',url:'https://cal.com/d/paidlinkfixture01'})},calendar||{});
+  const app=factory({db,stripe,queue,calendar:cal,mail:{emails:{send:async(m,options)=>{if(mailFailure)return {error:{message:'fixture email outage'}};(m.to==='mia@tmitechai.com'?ownerEmails:emails).push({m,options});return {data:{id:'mail_fake'}};}}},env:{JWT_SECRET:'fixture_only_not_a_real_key'}});
   const capture=(consent=false,offer='executive')=>app.capture({email:'owner@example.test',name:'Test Owner',company:'Test Company',offer,consent});
   return {app,db,jobs,emails,ownerEmails,sessions,capture,queue,failMail:value=>{mailFailure=value;},clearLocks:()=>{for(const key of rows.keys())if(key.startsWith('advantage_locks:'))rows.delete(key);}};
 }
@@ -87,14 +88,14 @@ test('recorded historical 5000 payments still reconcile without repricing',async
 
 
 test('roadmap checkout charges 997 and does not require an implementation agreement',async()=>{
- const h=harness(),l=await h.capture(false,'roadmap');await h.app.checkout({...l,authority:'authorized',agreed:true,amount:1,offer:'executive'});const s=[...h.sessions.values()][0];assert.equal(s.amount_total,99700);assert.equal(s.metadata.offer,'roadmap');assert.match(s.params.success_url,/opportunity-intake.html/);assert.match(s.params.cancel_url,/opportunity.html/);assert.equal(s.params.mode,'payment');await h.app.checkout({...l,authority:'authorized',agreed:true});assert.equal(h.sessions.size,1);await assert.rejects(h.app.opportunityIntake({...l,action:'opportunity_intake_get'}),e=>e.status===403);
+ const h=harness(),l=await h.capture(false,'roadmap');await h.app.checkout({...l,authority:'authorized',agreed:true,amount:1,offer:'executive'});const s=[...h.sessions.values()][0];assert.equal(s.amount_total,99700);assert.equal(s.metadata.offer,'roadmap');assert.equal(s.params.line_items[0].price_data.product_data.name,'TMI AI Opportunity Call');assert.match(s.params.success_url,/opportunity-intake.html/);assert.match(s.params.cancel_url,/opportunity.html/);assert.equal(s.params.mode,'payment');await h.app.checkout({...l,authority:'authorized',agreed:true});assert.equal(h.sessions.size,1);await assert.rejects(h.app.opportunityIntake({...l,action:'opportunity_intake_get'}),e=>e.status===403);
 });
 async function roadmapPaid(h){const l=await h.capture(false,'roadmap');await h.app.checkout({...l,authority:'authorized',agreed:true});const s=[...h.sessions.values()][0];Object.assign(s,{status:'complete',payment_status:'paid',customer_email:'owner@example.test',payment_intent:'pi_roadmap'});await h.app.settle(s);return {l,s};}
 test('roadmap purchase requires the recorded complete session, buyer, amount and currency',async()=>{
  const h=harness(),l=await h.capture(false,'roadmap');await h.app.checkout({...l,authority:'authorized',agreed:true});const s=[...h.sessions.values()][0];Object.assign(s,{status:'complete',payment_status:'paid',customer_email:'owner@example.test',payment_intent:'pi_roadmap'});for(const override of [{id:'cs_other'},{status:'open'},{customer_email:'another@example.test'},{amount_total:750000},{currency:'eur'},{payment_intent:null}])await assert.rejects(h.app.settle({...s,...override}),/mismatch/);assert.equal((await h.db.getById('advantage_leads',l.id)).status,'checkout');
 });
 test('paid roadmap intake saves drafts, submits once and notifies Mia with the answers',async()=>{
- const h=harness(),{l}=await roadmapPaid(h);await h.app.work(l.id,'paid');const receipt=h.emails.at(-1).m;assert.match(receipt.html,/Open booking & optional preparation/);assert.match(receipt.html,/Book my 60-minute roadmap call/);assert.doesNotMatch(receipt.html,/guaranteed 5|3 business days/);
+ const h=harness(),{l}=await roadmapPaid(h);await h.app.work(l.id,'paid');const receipt=h.emails.at(-1).m;assert.match(receipt.subject,/AI Opportunity Call purchase is confirmed/);assert.match(receipt.html,/Open booking & optional preparation/);assert.match(receipt.html,/Book my 60-minute call/);assert.match(receipt.html,/cal\.com\/d\/paidlinkfixture01/);assert.doesNotMatch(receipt.html,/miaeliana\/ai-opportunity-roadmap|AI Opportunity Roadmap|Book my 60-minute roadmap call/);assert.doesNotMatch(receipt.html,/guaranteed 5|3 business days/);
  await assert.rejects(h.app.opportunityIntake({...l,token:'wrong',action:'opportunity_intake_get'}),e=>e.status===403);
  await h.app.opportunityIntake({...l,action:'opportunity_intake_save',step:1,intake:{role:'Operations manager'}});assert.equal((await h.app.opportunityIntake({...l,action:'opportunity_intake_get'})).step,1);
  await assert.rejects(h.app.opportunityIntake({...l,action:'opportunity_intake_save',submit:true,intake:{}}),e=>e.status===400);
@@ -127,7 +128,7 @@ test('paid intake reminders stop for submitted, paused, replied and suppressed b
  for(const reason of ['paused','human','suppression']){const h=harness(),{l}=await roadmapPaid(h);await h.db.update('advantage_leads',l.id,{paid_at:new Date(Date.now()-86400000).toISOString(),...(reason==='submitted'?{opportunity_submitted_at:new Date().toISOString()}:reason==='paused'?{followups_paused:true}:reason==='human'?{human_active:true}:{})});if(reason==='suppression')await h.db.insert('suppression',{email:'owner@example.test'});await h.app.work(l.id,'onboarding');assert.equal(h.emails.length,0,reason);}
 });
 test('paid intake reminders are limited, link to the saved intake and can be unsubscribed without losing access',async()=>{
- const h=harness(),{l}=await roadmapPaid(h);assert.deepEqual(h.jobs.filter(j=>j.body.step.startsWith('onboarding')).map(j=>j.body.step),['onboarding','onboarding3','onboarding7']);for(const [step,delay] of [['onboarding',86400],['onboarding3',259200],['onboarding7',604800]]){await h.db.update('advantage_leads',l.id,{paid_at:new Date(Date.now()-delay*1000).toISOString()});await h.app.work(l.id,step);}assert.equal(h.emails.length,3);assert.match(h.emails[2].m.subject,/last/i);for(const {m} of h.emails){assert.match(m.html,/cal.com\/miaeliana\/ai-opportunity-roadmap/);assert.ok(m.headers['List-Unsubscribe']);}await h.app.unsubscribe(l.id,h.app.signature(l.id));assert.equal((await h.db.getById('advantage_leads',l.id)).status,'paid');assert.equal((await h.app.opportunityIntake({...l,action:'opportunity_intake_get'})).ok,true);
+ const h=harness(),{l}=await roadmapPaid(h);assert.deepEqual(h.jobs.filter(j=>j.body.step.startsWith('onboarding')).map(j=>j.body.step),['onboarding','onboarding3','onboarding7']);for(const [step,delay] of [['onboarding',86400],['onboarding3',259200],['onboarding7',604800]]){await h.db.update('advantage_leads',l.id,{paid_at:new Date(Date.now()-delay*1000).toISOString()});await h.app.work(l.id,step);}assert.equal(h.emails.length,3);assert.match(h.emails[2].m.subject,/last AI Opportunity Call booking reminder/i);for(const {m} of h.emails){assert.match(m.html,/cal\.com\/d\/paidlinkfixture01/);assert.match(m.html,/Book my 60-minute call/);assert.doesNotMatch(m.html,/miaeliana\/ai-opportunity-roadmap/);assert.ok(m.headers['List-Unsubscribe']);}await h.app.unsubscribe(l.id,h.app.signature(l.id));assert.equal((await h.db.getById('advantage_leads',l.id)).status,'paid');assert.equal((await h.app.opportunityIntake({...l,action:'opportunity_intake_get'})).ok,true);
 });
 test('late outbox catchup does not send stale reminders in a burst',async()=>{const h=harness(),{l}=await roadmapPaid(h);await h.db.update('advantage_leads',l.id,{paid_at:new Date(Date.now()-10*86400000).toISOString()});for(const step of ['onboarding','onboarding3','onboarding7'])await h.app.work(l.id,step);assert.equal(h.emails.length,0);});
 test('refunds cannot be resurrected by replayed purchase or queued follow-up',async()=>{const h=harness(),{l,s}=await roadmapPaid(h);await h.app.event({type:'charge.refunded',data:{object:{payment_intent:'pi_roadmap'}}});assert.equal(await h.app.settle(s),false);await h.app.work(l.id,'paid');assert.equal((await h.db.getById('advantage_leads',l.id)).status,'refunded');assert.equal(h.emails.length,0);});
@@ -138,15 +139,44 @@ test('booking link is paid-only and booking never completes the intake',async()=
  const h=harness({lookup:async()=>({available:true,booking:{status:'accepted',start:'2026-12-01T12:00:00Z'}})}),l=await h.capture(false,'roadmap');
  await assert.rejects(h.app.opportunityIntake({...l,action:'opportunity_intake_get'}),e=>e.status===403);
  const paid=await roadmapPaid(h),d=await h.app.opportunityIntake({...paid.l,action:'opportunity_intake_get'});
- assert.equal(d.booking_url,'https://cal.com/miaeliana/ai-opportunity-roadmap');assert.equal(d.booking.status,'accepted');assert.equal(d.submitted,false);
+ assert.equal(d.booking_url,null);assert.equal(d.booking.status,'accepted');assert.equal(d.submitted,false);
  assert.equal((await h.db.getById('advantage_leads',paid.l.id)).onboarding_at,undefined);
+});
+test('only a confirmed purchase receives a single-use booking link and a public calendar URL is never issued',async()=>{
+ const issued=[];const h=harness({issueLink:async()=>{issued.push(1);return {linkId:'paidlinkfixture01',url:'https://cal.com/miaeliana/ai-opportunity-roadmap'};}});
+ const l=await h.capture(false,'roadmap');await assert.rejects(h.app.opportunityIntake({...l,action:'opportunity_intake_get'}),e=>e.status===403);assert.equal(issued.length,0);
+ await h.app.checkout({...l,authority:'authorized',agreed:true});assert.equal(issued.length,0);assert.equal((await h.db.getById('advantage_leads',l.id)).status,'checkout');
+ const s=[...h.sessions.values()][0];Object.assign(s,{status:'complete',payment_status:'paid',customer_email:'owner@example.test',payment_intent:'pi_public'});await h.app.settle(s);await h.app.work(l.id,'paid');assert.equal(issued.length,1);const receipt=h.emails.at(-1).m;assert.match(receipt.html,/not ready yet/);assert.doesNotMatch(receipt.html,/cal\.com\/miaeliana/);
+});
+test('a paid buyer gets one private link on the intake page and in email, and an unpaid booking is cancelled',async()=>{
+ const cancelled=[];const bookings={
+  'booking-paid':{uid:'booking-paid',eventTypeId:7939176,status:'accepted',hashedLink:'paidlinkfixture01',attendees:[{email:'owner@example.test'}],createdAt:new Date().toISOString()},
+  'booking-public':{uid:'booking-public',eventTypeId:7939176,status:'accepted',hashedLink:null,attendees:[{email:'owner@example.test'}],createdAt:new Date().toISOString()},
+  'booking-reschedule':{uid:'booking-reschedule',eventTypeId:7939176,status:'accepted',hashedLink:null,rescheduledFromUid:'earlier-booking',attendees:[{email:'owner@example.test'}],createdAt:new Date().toISOString()},
+  'booking-unknown':{uid:'booking-unknown',eventTypeId:7939176,status:'accepted',attendees:[{email:'owner@example.test'}],createdAt:new Date().toISOString()},
+  'booking-other':{uid:'booking-other',eventTypeId:1,status:'accepted',hashedLink:null,attendees:[{email:'owner@example.test'}],createdAt:new Date().toISOString()},
+ };
+ const h=harness({lookup:async()=>({available:true,booking:null}),getBooking:async uid=>bookings[uid],cancelBooking:async uid=>{cancelled.push(uid);}});
+ const l=await h.capture(false,'roadmap');assert.equal(await h.app.buyerBookingUrl(await h.db.getById('advantage_leads',l.id)),null);
+ const {l:paid}=await roadmapPaid(h);const first=await h.app.opportunityIntake({...paid,action:'opportunity_intake_get'});
+ const href=new URL(first.booking_url);assert.equal(href.hostname,'cal.com');assert.equal(href.pathname,'/d/paidlinkfixture01');assert.equal(href.searchParams.get('email'),'owner@example.test');assert.equal(first.booking_url.includes('miaeliana'),false);
+ const second=await h.app.opportunityIntake({...paid,action:'opportunity_intake_get'});assert.equal(second.booking_url,first.booking_url);
+ assert.equal((await h.app.enforceOpportunityBooking({uid:'booking-paid'})).action,'allowed');
+ assert.equal((await h.app.enforceOpportunityBooking({uid:'booking-public'})).action,'cancelled');
+ assert.equal((await h.app.enforceOpportunityBooking({uid:'booking-reschedule'})).action,'allowed');
+ assert.equal((await h.app.enforceOpportunityBooking({uid:'booking-unknown'})).action,'unverifiable');
+ assert.equal((await h.app.enforceOpportunityBooking({uid:'booking-other'})).action,'ignored');
+ assert.deepEqual(cancelled,['booking-public']);
+ await h.app.event({type:'charge.refunded',data:{object:{payment_intent:'pi_roadmap'}}});
+ assert.equal((await h.app.enforceOpportunityBooking({uid:'booking-paid'})).action,'cancelled');
+ assert.equal(await h.app.buyerBookingUrl(await h.db.getById('advantage_leads',paid.id)),null);
 });
 test('paid reminders distinguish booked, brief submitted, both done, and calendar outage',async()=>{
  for(const [booked,submitted,available] of [[true,false,true],[false,true,true],[true,true,true],[false,true,false]]){
  const h=harness({lookup:async()=>({available,booking:booked?{status:'accepted'}:null})}),{l}=await roadmapPaid(h);
  await h.db.update('advantage_leads',l.id,{paid_at:new Date(Date.now()-86400000).toISOString(),...(submitted?{opportunity_submitted_at:new Date().toISOString(),onboarding_at:new Date().toISOString()}:{})});
  await h.app.work(l.id,'onboarding');if(booked){assert.equal(h.emails.length,0);continue;}
- const html=h.emails.at(-1).m.html;assert.equal(html.includes('Book my 60-minute roadmap call'),!booked);assert.equal(html.includes('Continue my saved intake'),false);if(!available)assert.match(html,/no need to book again/);
+ const html=h.emails.at(-1).m.html;assert.equal(html.includes('Book my 60-minute call'),!booked);assert.equal(html.includes('Continue my saved intake'),false);assert.doesNotMatch(html,/miaeliana\/ai-opportunity-roadmap/);if(!available)assert.match(html,/no need to book again/);
  }
 });
 
